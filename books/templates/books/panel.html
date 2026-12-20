@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Puzzle Book Generator</title>
+  <style>
+    :root { --ink: #1c2430; --muted: #6a7480; --line: #e3e7ec; --accent: #2f5d8a; --bg: #f5f7f9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+    main { max-width: 760px; margin: 48px auto; padding: 0 20px; }
+    h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); margin: 0 0 28px; }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 22px 24px; }
+    form { display: grid; gap: 18px; }
+    .label { font-weight: 600; font-size: 13px; margin-bottom: 8px; display: block; }
+    .levels { display: flex; gap: 10px; }
+    .levels label { flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; }
+    .levels label:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 3px #dbe6f1; }
+    .levels input { accent-color: var(--accent); margin: 0 6px 0 0; }
+    .levels small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+    input[type=number] { width: 140px; height: 40px; padding: 0 12px; border: 1px solid #c8d0d8; border-radius: 8px; font: inherit; }
+    button { justify-self: start; height: 44px; padding: 0 22px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    button:hover { background: #244a6f; }
+    .errors { color: #a1222f; font-size: 13.5px; margin: 0; }
+    h2 { font-size: 15px; margin: 32px 0 10px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+    th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
+    th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: #fafbfc; }
+    tr:last-child td { border-bottom: 0; }
+    .bar { width: 140px; height: 7px; background: var(--line); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }
+    .bar i { display: block; height: 100%; background: var(--accent); transition: width 0.3s; }
+    .done { color: #1d7a46; font-weight: 600; }
+    .failed { color: #a1222f; }
+    .num { font-variant-numeric: tabular-nums; }
+    .empty { color: var(--muted); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Puzzle Book Generator</h1>
+  <p class="sub">Classic 9×9 sudoku, every puzzle proven to have exactly one solution. Books are 6×9 inch PDFs, ready to print.</p>
+
+  <div class="card">
+    <form method="post">
+      {% csrf_token %}
+      <div>
+        <span class="label">Level</span>
+        <div class="levels">
+          {% for radio in form.level %}
+            <label>{{ radio.tag }}{{ radio.choice_label }}
+              <small>{% if radio.data.value == "easy" %}Singles only{% elif radio.data.value == "medium" %}Pairs, pointing, box/line{% else %}X-Wing, XY-Wing, Swordfish{% endif %}</small>
+            </label>
+          {% endfor %}
+        </div>
+      </div>
+      <div>
+        <label class="label" for="{{ form.quantity.id_for_label }}">Number of puzzles</label>
+        {{ form.quantity }}
+      </div>
+      {% if form.errors %}<p class="errors">{% for f in form %}{% for e in f.errors %}{{ f.label }}: {{ e }} {% endfor %}{% endfor %}</p>{% endif %}
+      <button type="submit">Generate book</button>
+    </form>
+  </div>
+
+  <h2>Books</h2>
+  <table>
+    <thead><tr><th>Created</th><th>Level</th><th>Puzzles</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {% for book in books %}
+      <tr data-book="{{ book.id }}" data-status="{{ book.status }}">
+        <td class="num"><time datetime="{{ book.created_at|date:"c" }}">{{ book.created_at|date:"M j, H:i" }} UTC</time></td>
+        <td>{{ book.get_level_display }}</td>
+        <td class="num">{{ book.quantity }}</td>
+        <td class="state">
+          {% if book.status == "done" %}<span class="done">Ready</span>
+          {% elif book.status == "failed" %}<span class="failed" title="{{ book.error }}">Failed</span>
+          {% else %}<span class="bar"><i style="width: {% widthratio book.progress book.quantity 100 %}%"></i></span><span class="num">{{ book.progress }} / {{ book.quantity }}</span>
+          {% endif %}
+        </td>
+        <td class="link">{% if book.status == "done" %}<a href="{% url 'books:download' book.id %}">Download PDF</a>{% endif %}</td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="5" class="empty">No books yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</main>
+<script>
+  // Show creation times in the viewer's own time zone (the server stores UTC).
+  const fmt = new Intl.DateTimeFormat(undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false});
+  document.querySelectorAll('time[datetime]').forEach(t => { t.textContent = fmt.format(new Date(t.getAttribute('datetime'))); });
+  // Poll the books that are still being generated; the work itself runs in the Celery worker.
+  const pending = () => [...document.querySelectorAll('tr[data-book]')].filter(r => ['queued', 'running'].includes(r.dataset.status));
+  async function refresh() {
+    for (const row of pending()) {
+      const res = await fetch(`/books/${row.dataset.book}/status/`);
+      if (!res.ok) continue;
+      const b = await res.json();
+      row.dataset.status = b.status;
+      const state = row.querySelector('.state');
+      if (b.status === 'done') {
+        state.innerHTML = '<span class="done">Ready</span>';
+        row.querySelector('.link').innerHTML = `<a href="${b.pdf_url}">Download PDF</a>`;
+      } else if (b.status === 'failed') {
+        state.innerHTML = '<span class="failed"></span>';
+        state.firstChild.textContent = 'Failed';
+        state.firstChild.title = b.error;
+      } else {
+        const pct = Math.round((100 * b.progress) / b.quantity);
+        state.innerHTML = `<span class="bar"><i style="width:${pct}%"></i></span><span class="num">${b.progress} / ${b.quantity}</span>`;
+      }
+    }
+    if (pending().length) setTimeout(refresh, 1000);
+  }
+  if (pending().length) setTimeout(refresh, 1000);
+</script>
+</body>
+</html>
