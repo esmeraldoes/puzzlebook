@@ -1,0 +1,124 @@
+name: Docker
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versions
+        run: |
+          docker --version
+          docker compose version
+
+      - name: docker compose up
+        run: docker compose up -d --build
+
+      - name: Wait for the panel
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://localhost:8000/; then
+              echo "Panel is up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "Panel did not come up"; exit 1
+
+      - name: Containers
+        run: docker compose ps
+
+      - name: Generate a 30-puzzle Hard book through the panel
+        run: |
+          set -e
+          curl -sf -c cookies.txt -o panel.html http://localhost:8000/
+          token=$(grep -o 'name="csrfmiddlewaretoken" value="[^"]*"' panel.html | sed 's/.*value="//; s/"$//')
+          code=$(curl -s -b cookies.txt -c cookies.txt -o /dev/null -w '%{http_code}' \
+            --data-urlencode "csrfmiddlewaretoken=$token" \
+            --data-urlencode "level=hard" \
+            --data-urlencode "quantity=30" \
+            http://localhost:8000/)
+          echo "POST / -> $code"
+          test "$code" = 302
+
+          book=$(curl -sf http://localhost:8000/ | grep -o 'data-book="[^"]*"' | head -1 | sed 's/data-book="//; s/"$//')
+          echo "Book id: $book"
+          echo "BOOK=$book" >> "$GITHUB_ENV"
+
+          start=$(date +%s)
+          last=""
+          while true; do
+            status=$(curl -sf "http://localhost:8000/books/$book/status/")
+            state=$(echo "$status" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["status"], s["progress"], "/", s["quantity"])')
+            if [ "$state" != "$last" ]; then echo "$(( $(date +%s) - start ))s  $state"; last="$state"; fi
+            case "$state" in
+              done*) break ;;
+              failed*) echo "$status"; exit 1 ;;
+            esac
+            if [ $(( $(date +%s) - start )) -gt 600 ]; then echo "Timed out"; exit 1; fi
+            sleep 1
+          done
+          echo "Generated in $(( $(date +%s) - start ))s"
+
+      - name: Download and check the PDF
+        run: |
+          set -e
+          curl -sf -D headers.txt -o book.pdf "http://localhost:8000/books/$BOOK/pdf/"
+          grep -i '^content-type\|^content-disposition' headers.txt
+          ls -l book.pdf
+          docker compose exec -T web python -c '
+          import io, sys
+          from pypdf import PdfReader
+          r = PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+          sizes = {(float(p.mediabox.width), float(p.mediabox.height)) for p in r.pages}
+          print("pages:", len(r.pages), "| page sizes (pt):", sizes)
+          assert sizes == {(432.0, 648.0)}, "pages must be 6x9 in"
+          texts = [p.extract_text() for p in r.pages]
+          first_solutions = next(i for i, t in enumerate(texts, 1) if t.startswith("Solutions"))
+          puzzles = sum(t.startswith("Puzzle ") for t in texts[: first_solutions - 1])
+          print("puzzle pages:", puzzles, "| solutions start on page", first_solutions)
+          assert puzzles == 30 and first_solutions % 2 == 1
+          fonts = {f.get_object()["/BaseFont"]: f.get_object() for p in r.pages for f in p["/Resources"]["/Font"].values()}
+          for name, f in fonts.items():
+              assert "/FontFile2" in f["/FontDescriptor"].get_object(), f"{name} not embedded"
+          print("embedded fonts:", sorted(fonts))
+          ' < book.pdf
+
+      - name: Check every puzzle in the book has exactly one solution
+        run: |
+          docker compose exec -T web python manage.py shell -c '
+          from books.models import Book
+          from sudoku.solver import count_solutions
+          from sudoku.logic import grade
+          book = Book.objects.get(pk="'"$BOOK"'")
+          for p in book.puzzles:
+              assert count_solutions(p["givens"], 2) == 1
+              assert grade(p["givens"]).level == "hard"
+          scores = [p["score"] for p in book.puzzles]
+          print(len(book.puzzles), "puzzles, all unique and graded hard; scores", min(scores), "to", max(scores))
+          '
+
+      - name: Run the test suite inside the container
+        run: docker compose exec -T web pytest -v
+
+      - name: Upload the generated book
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sudoku-hard-30
+          path: book.pdf
+          if-no-files-found: ignore
+
+      - name: Container logs
+        if: always()
+        run: docker compose logs --no-color --timestamps
+
+      - name: docker compose down
+        if: always()
+        run: docker compose down -v
